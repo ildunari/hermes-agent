@@ -542,23 +542,69 @@ def foreign_state_db_holders(db_path: Path) -> list[tuple[int, str]]:
             holders.append((-1, f"open-file scan failed: {exc}"))
         return holders
 
+    holders.extend(_psutil_foreign_holders(watched))
+    return holders
+
+
+def _darwin_has_no_descriptors(pid: int) -> bool:
+    """True only when the kernel itself reports an empty descriptor table for *pid*.
+
+    psutil (#2116, open upstream) raises a bare ``RuntimeError("proc_pidinfo(PROC_PIDLISTFDS) 2/2
+    syscall failed")`` for a live process that has closed every descriptor (a ``closerange(0, …)``
+    daemon): ``PROC_PIDLISTFDS`` then copies zero bytes with errno 0, which psutil reads as a failed
+    call. Zero bytes with errno 0 is the kernel's answer "no descriptors"; any errno (ESRCH,
+    EPERM, …) or a non-empty listing is not that answer, so the caller keeps failing closed."""
+    if sys.platform != "darwin":
+        return False
+    import ctypes
+
+    from persistence.sqlite._state.dbfile import _DARWIN_PIDLISTFDS, _darwin_libproc
+
+    lib = _darwin_libproc()
+    size = 4096
+    buffer = ctypes.create_string_buffer(size)
+    ctypes.set_errno(0)
+    used = lib.proc_pidinfo(pid, _DARWIN_PIDLISTFDS, 0, buffer, size)
+    return used == 0 and ctypes.get_errno() == 0
+
+
+def _psutil_open_files(process) -> Optional[list]:
+    """``process.open_files()`` with psutil's ``process_iter`` semantics (gone/zombie/denied read
+    as ``None``), except that psutil's #2116 RuntimeError for a descriptor-less process reads as
+    ``[]``. Any other RuntimeError propagates: one process the scan cannot read must not be
+    mistaken for a quiet one."""
+    assert psutil is not None  # only reached from _psutil_foreign_holders, which checked
+    try:
+        return process.open_files()
+    except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
+        return None
+    except RuntimeError:
+        if _darwin_has_no_descriptors(process.pid):
+            return []
+        raise
+
+
+def _psutil_foreign_holders(watched: set[str]) -> list[tuple[int, str]]:
+    """The psutil leg of :func:`foreign_state_db_holders` (macOS and other non-/proc POSIX hosts)."""
     if psutil is None:
         return [(-1, "open-file scan unavailable")]
+    holders: list[tuple[int, str]] = []
+    own_pid = os.getpid()
     try:
-        for process in psutil.process_iter(["pid", "open_files"]):
-            info = process.info
-            pid = int(info["pid"])
-            if pid == os.getpid():
+        for process in psutil.process_iter(["pid"]):
+            pid = int(process.info["pid"])
+            if pid == own_pid:
                 continue
-            for opened in info.get("open_files") or ():
+            for opened in _psutil_open_files(process) or ():
                 path = getattr(opened, "path", "")
                 if path and canonical_sqlite_path(os.path.realpath(path)) in watched:
                     holders.append((pid, path))
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- fail-closed boundary: any scan error is an unknown holder
         logger.warning(
             "Could not prove state.db has no foreign holders; "
             "deferring structural maintenance: %s",
             exc,
+            exc_info=True,
         )
         holders.append((-1, f"open-file scan failed: {exc}"))
     return holders
